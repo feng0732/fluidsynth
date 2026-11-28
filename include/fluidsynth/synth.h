@@ -338,6 +338,18 @@ FLUIDSYNTH_API
 int fluid_synth_tuning_iteration_next(fluid_synth_t *synth, int *bank, int *prog);
 FLUIDSYNTH_API int fluid_synth_tuning_dump(fluid_synth_t *synth, int bank, int prog,
         char *name, int len, double *pitch);
+
+FLUIDSYNTH_API fluid_tuning_snapshot_t *fluid_synth_get_tuning_snapshot(fluid_synth_t *synth);
+FLUIDSYNTH_API void fluid_tuning_snapshot_free(fluid_tuning_snapshot_t *snapshot);
+FLUIDSYNTH_API int fluid_tuning_snapshot_get_scale_count(const fluid_tuning_snapshot_t *snapshot);
+FLUIDSYNTH_API int fluid_tuning_snapshot_get_scale(const fluid_tuning_snapshot_t *snapshot, int index,
+        int *bank, int *prog, char *name, int len, double *pitch);
+FLUIDSYNTH_API int fluid_tuning_snapshot_get_channel_count(const fluid_tuning_snapshot_t *snapshot);
+FLUIDSYNTH_API int fluid_tuning_snapshot_get_channel(const fluid_tuning_snapshot_t *snapshot, int index,
+        int *bank, int *prog, int *scale_index);
+FLUIDSYNTH_API int fluid_tuning_snapshot_get_voice_count(const fluid_tuning_snapshot_t *snapshot);
+FLUIDSYNTH_API int fluid_tuning_snapshot_get_voice(const fluid_tuning_snapshot_t *snapshot, int index,
+        int *channel, int *key, int *actual_key, double *pitch, unsigned int *id);
 /** @} MIDI Tuning */
 
 

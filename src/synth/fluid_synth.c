@@ -7774,6 +7774,376 @@ fluid_synth_tuning_dump(fluid_synth_t *synth, int bank, int prog,
 }
 
 /**
+ * Take a snapshot of the MIDI Tuning Standard state.
+ *
+ * The returned snapshot is an immutable, self-contained copy of everything
+ * that determines which pitch an MTS scale assigns to a note:
+ * - every tuning scale currently defined on the synthesizer (bank/program,
+ *   name and the 128 absolute pitch values in cents),
+ * - the scale each MIDI channel is currently bound to (or that it is unbound),
+ * - for every note that is actually sounding, the tuning-derived pitch it was
+ *   started with, in absolute cents.
+ *
+ * The last group deliberately reports the pitch the voice really uses, so it
+ * obeys the <c>apply</c> flag of the tuning calls: if a scale was replaced with
+ * <c>apply == FALSE</c>, already sounding voices keep their previous pitch while
+ * the scale list and channel binding show the new definition. Pitches are the
+ * nominal tuning values only; pitch bend, vibrato and other modulation are not
+ * included. Taking a snapshot never changes any playback state.
+ *
+ * The caller owns the snapshot and must release it with
+ * fluid_tuning_snapshot_free(). A snapshot stays unchanged after later tuning
+ * edits, and remains valid even after the synth has been deleted.
+ *
+ * @param synth FluidSynth instance
+ * @return A new snapshot, or NULL on invalid arguments or out of memory
+ * @since 2.6.4
+ */
+fluid_tuning_snapshot_t *
+fluid_synth_get_tuning_snapshot(fluid_synth_t *synth)
+{
+    fluid_tuning_snapshot_t *snapshot;
+    int scale_count = 0, channel_count, voice_count = 0;
+    int bank, prog, chan, i;
+
+    fluid_return_val_if_fail(synth != NULL, NULL);
+    fluid_synth_api_enter(synth);
+
+    /* Count the defined scales. */
+    if(synth->tuning != NULL)
+    {
+        for(bank = 0; bank < 128; bank++)
+        {
+            if(synth->tuning[bank] == NULL)
+            {
+                continue;
+            }
+
+            for(prog = 0; prog < 128; prog++)
+            {
+                if(synth->tuning[bank][prog] != NULL)
+                {
+                    scale_count++;
+                }
+            }
+        }
+    }
+
+    channel_count = synth->midi_channels;
+
+    /* Count the notes that are actually sounding. */
+    for(i = 0; i < synth->polyphony; i++)
+    {
+        if(fluid_voice_is_playing(synth->voice[i]))
+        {
+            voice_count++;
+        }
+    }
+
+    snapshot = new_fluid_tuning_snapshot(scale_count, channel_count, voice_count);
+
+    if(snapshot == NULL)
+    {
+        FLUID_API_RETURN(NULL);
+    }
+
+    /* Copy every defined scale into the snapshot. */
+    scale_count = 0;
+
+    for(bank = 0; bank < 128 && scale_count < snapshot->scale_count; bank++)
+    {
+        if(synth->tuning == NULL || synth->tuning[bank] == NULL)
+        {
+            continue;
+        }
+
+        for(prog = 0; prog < 128 && scale_count < snapshot->scale_count; prog++)
+        {
+            fluid_tuning_t *tuning = synth->tuning[bank][prog];
+            fluid_tuning_snapshot_scale_t *scale = &snapshot->scales[scale_count];
+
+            if(tuning == NULL)
+            {
+                continue;
+            }
+
+            scale->bank = bank;
+            scale->prog = prog;
+            scale->name = FLUID_STRDUP(fluid_tuning_get_name(tuning));
+
+            if(scale->name == NULL)
+            {
+                /* Keep the entry but with an empty label rather than failing the
+                 * whole snapshot because of a single allocation. */
+                scale->name = FLUID_STRDUP("");
+            }
+
+            for(i = 0; i < 128; i++)
+            {
+                scale->pitch[i] = fluid_tuning_get_pitch(tuning, i);
+            }
+
+            scale_count++;
+        }
+    }
+
+    /* Record the scale each channel is currently bound to. */
+    for(chan = 0; chan < channel_count; chan++)
+    {
+        fluid_channel_t *channel = synth->channel[chan];
+        fluid_tuning_t *tuning = fluid_channel_get_tuning(channel);
+        fluid_tuning_snapshot_channel_t *entry = &snapshot->channels[chan];
+
+        entry->scale_index = -1;
+
+        if(tuning == NULL)
+        {
+            /* The channel currently has no MTS scale applied, so there is no
+             * selection to report. */
+            entry->bank = -1;
+            entry->prog = -1;
+            entry->has_tuning = FALSE;
+            continue;
+        }
+
+        entry->bank = fluid_tuning_get_bank(tuning);
+        entry->prog = fluid_tuning_get_prog(tuning);
+        entry->has_tuning = TRUE;
+
+        /* Resolve the table to the scale entry copied above. */
+        for(i = 0; i < scale_count; i++)
+        {
+            if(snapshot->scales[i].bank == entry->bank
+                    && snapshot->scales[i].prog == entry->prog)
+            {
+                entry->scale_index = i;
+                break;
+            }
+        }
+    }
+
+    /* Capture the tuning pitch each sounding voice was actually started with.
+     * The count above was taken under the same API lock, so if a voice started
+     * or stopped concurrently, the loop below is bounded by the allocated size. */
+    voice_count = 0;
+
+    for(i = 0; i < synth->polyphony && voice_count < snapshot->voice_count; i++)
+    {
+        fluid_voice_t *voice = synth->voice[i];
+        fluid_tuning_snapshot_voice_t *entry;
+
+        if(!fluid_voice_is_playing(voice))
+        {
+            continue;
+        }
+
+        entry = &snapshot->voices[voice_count++];
+        entry->channel = fluid_voice_get_channel(voice);
+        entry->key = fluid_voice_get_key(voice);
+        entry->actual_key = fluid_voice_get_actual_key(voice);
+        /* GEN_PITCH holds the nominal tuning pitch of the note; it excludes
+         * channel tuning, pitch bend and all other modulation. */
+        entry->pitch = (double)voice->gen[GEN_PITCH].val;
+        entry->id = voice->id;
+    }
+
+    snapshot->voice_count = voice_count;
+
+    FLUID_API_RETURN(snapshot);
+}
+
+/**
+ * Release a snapshot returned by fluid_synth_get_tuning_snapshot().
+ * @param snapshot Snapshot to free, may be NULL
+ * @since 2.6.4
+ */
+void
+fluid_tuning_snapshot_free(fluid_tuning_snapshot_t *snapshot)
+{
+    delete_fluid_tuning_snapshot(snapshot);
+}
+
+/**
+ * Get the number of tuning scales captured in a snapshot.
+ * @param snapshot Snapshot from fluid_synth_get_tuning_snapshot()
+ * @return Scale count, or 0 for a NULL snapshot
+ * @since 2.6.4
+ */
+int
+fluid_tuning_snapshot_get_scale_count(const fluid_tuning_snapshot_t *snapshot)
+{
+    return snapshot != NULL ? snapshot->scale_count : 0;
+}
+
+/**
+ * Read one captured tuning scale.
+ * @param snapshot Snapshot from fluid_synth_get_tuning_snapshot()
+ * @param index Scale index, 0 to fluid_tuning_snapshot_get_scale_count() - 1
+ * @param bank Location to store the tuning bank, or NULL
+ * @param prog Location to store the tuning program, or NULL
+ * @param name Location to store the scale name, or NULL
+ * @param len Size of \p name including the terminating NULL byte
+ * @param pitch Location to store 128 absolute pitch values in cents, or NULL
+ * @return #FLUID_OK on success, #FLUID_FAILED on invalid arguments
+ * @since 2.6.4
+ */
+int
+fluid_tuning_snapshot_get_scale(const fluid_tuning_snapshot_t *snapshot, int index,
+                                int *bank, int *prog, char *name, int len,
+                                double *pitch)
+{
+    const fluid_tuning_snapshot_scale_t *scale;
+
+    fluid_return_val_if_fail(snapshot != NULL, FLUID_FAILED);
+    fluid_return_val_if_fail(index >= 0 && index < snapshot->scale_count, FLUID_FAILED);
+    fluid_return_val_if_fail(name == NULL || len > 0, FLUID_FAILED);
+
+    scale = &snapshot->scales[index];
+
+    if(bank != NULL)
+    {
+        *bank = scale->bank;
+    }
+
+    if(prog != NULL)
+    {
+        *prog = scale->prog;
+    }
+
+    if(name != NULL)
+    {
+        FLUID_SNPRINTF(name, len - 1, "%s", scale->name != NULL ? scale->name : "");
+        name[len - 1] = 0;
+    }
+
+    if(pitch != NULL)
+    {
+        FLUID_MEMCPY(pitch, scale->pitch, 128 * sizeof(double));
+    }
+
+    return FLUID_OK;
+}
+
+/**
+ * Get the number of MIDI channels captured in a snapshot.
+ * @param snapshot Snapshot from fluid_synth_get_tuning_snapshot()
+ * @return Channel count, or 0 for a NULL snapshot
+ * @since 2.6.4
+ */
+int
+fluid_tuning_snapshot_get_channel_count(const fluid_tuning_snapshot_t *snapshot)
+{
+    return snapshot != NULL ? snapshot->channel_count : 0;
+}
+
+/**
+ * Read the tuning selection of one captured MIDI channel.
+ * @param snapshot Snapshot from fluid_synth_get_tuning_snapshot()
+ * @param index Channel index, 0 to fluid_tuning_snapshot_get_channel_count() - 1
+ * @param bank Location to store the selected tuning bank, or NULL. Set to -1
+ *   when the channel is not bound to any scale.
+ * @param prog Location to store the selected tuning program, or NULL. Set to -1
+ *   when the channel is not bound to any scale.
+ * @param scale_index Location to store the index of the bound scale within the
+ *   snapshot, or -1 if the channel is not bound to any scale; may be NULL
+ * @return #FLUID_OK on success, #FLUID_FAILED on invalid arguments
+ * @since 2.6.4
+ */
+int
+fluid_tuning_snapshot_get_channel(const fluid_tuning_snapshot_t *snapshot, int index,
+                                  int *bank, int *prog, int *scale_index)
+{
+    const fluid_tuning_snapshot_channel_t *entry;
+
+    fluid_return_val_if_fail(snapshot != NULL, FLUID_FAILED);
+    fluid_return_val_if_fail(index >= 0 && index < snapshot->channel_count, FLUID_FAILED);
+
+    entry = &snapshot->channels[index];
+
+    if(bank != NULL)
+    {
+        *bank = entry->bank;
+    }
+
+    if(prog != NULL)
+    {
+        *prog = entry->prog;
+    }
+
+    if(scale_index != NULL)
+    {
+        *scale_index = entry->has_tuning ? entry->scale_index : -1;
+    }
+
+    return FLUID_OK;
+}
+
+/**
+ * Get the number of sounding notes captured in a snapshot.
+ * @param snapshot Snapshot from fluid_synth_get_tuning_snapshot()
+ * @return Voice count, or 0 for a NULL snapshot
+ * @since 2.6.4
+ */
+int
+fluid_tuning_snapshot_get_voice_count(const fluid_tuning_snapshot_t *snapshot)
+{
+    return snapshot != NULL ? snapshot->voice_count : 0;
+}
+
+/**
+ * Read the tuning pitch one captured sounding note is using.
+ * @param snapshot Snapshot from fluid_synth_get_tuning_snapshot()
+ * @param index Voice index, 0 to fluid_tuning_snapshot_get_voice_count() - 1
+ * @param channel Location to store the MIDI channel, or NULL
+ * @param key Location to store the originating key, or NULL
+ * @param actual_key Location to store the effective key, or NULL
+ * @param pitch Location to store the tuning-derived pitch in absolute cents,
+ *   excluding pitch bend and modulation, or NULL
+ * @param id Location to store the voice id, or NULL
+ * @return #FLUID_OK on success, #FLUID_FAILED on invalid arguments
+ * @since 2.6.4
+ */
+int
+fluid_tuning_snapshot_get_voice(const fluid_tuning_snapshot_t *snapshot, int index,
+                                int *channel, int *key, int *actual_key,
+                                double *pitch, unsigned int *id)
+{
+    const fluid_tuning_snapshot_voice_t *entry;
+
+    fluid_return_val_if_fail(snapshot != NULL, FLUID_FAILED);
+    fluid_return_val_if_fail(index >= 0 && index < snapshot->voice_count, FLUID_FAILED);
+
+    entry = &snapshot->voices[index];
+
+    if(channel != NULL)
+    {
+        *channel = entry->channel;
+    }
+
+    if(key != NULL)
+    {
+        *key = entry->key;
+    }
+
+    if(actual_key != NULL)
+    {
+        *actual_key = entry->actual_key;
+    }
+
+    if(pitch != NULL)
+    {
+        *pitch = entry->pitch;
+    }
+
+    if(id != NULL)
+    {
+        *id = entry->id;
+    }
+
+    return FLUID_OK;
+}
+
+/**
  * Get settings assigned to a synth.
  * @param synth FluidSynth instance
  * @return FluidSynth settings which are assigned to the synth

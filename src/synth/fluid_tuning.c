@@ -187,3 +187,94 @@ void fluid_tuning_set_pitch(fluid_tuning_t *tuning, int key, double pitch)
         tuning->pitch[key] = pitch;
     }
 }
+
+/* Allocate an empty snapshot with room for the given number of entries. */
+fluid_tuning_snapshot_t *new_fluid_tuning_snapshot(int scale_count, int channel_count,
+        int voice_count)
+{
+    fluid_tuning_snapshot_t *snapshot;
+
+    if(scale_count < 0 || channel_count < 0 || voice_count < 0)
+    {
+        return NULL;
+    }
+
+    snapshot = FLUID_NEW(fluid_tuning_snapshot_t);
+
+    if(snapshot == NULL)
+    {
+        FLUID_LOG(FLUID_PANIC, "Out of memory");
+        return NULL;
+    }
+
+    FLUID_MEMSET(snapshot, 0, sizeof(*snapshot));
+
+    if(scale_count > 0)
+    {
+        snapshot->scales = FLUID_ARRAY(fluid_tuning_snapshot_scale_t, scale_count);
+
+        if(snapshot->scales == NULL)
+        {
+            FLUID_FREE(snapshot);
+            return NULL;
+        }
+
+        FLUID_MEMSET(snapshot->scales, 0, scale_count * sizeof(*snapshot->scales));
+    }
+
+    snapshot->scale_count = scale_count;
+
+    if(channel_count > 0)
+    {
+        snapshot->channels = FLUID_ARRAY(fluid_tuning_snapshot_channel_t, channel_count);
+
+        if(snapshot->channels == NULL)
+        {
+            delete_fluid_tuning_snapshot(snapshot);
+            return NULL;
+        }
+
+        FLUID_MEMSET(snapshot->channels, 0, channel_count * sizeof(*snapshot->channels));
+    }
+
+    snapshot->channel_count = channel_count;
+
+    if(voice_count > 0)
+    {
+        snapshot->voices = FLUID_ARRAY(fluid_tuning_snapshot_voice_t, voice_count);
+
+        if(snapshot->voices == NULL)
+        {
+            delete_fluid_tuning_snapshot(snapshot);
+            return NULL;
+        }
+
+        FLUID_MEMSET(snapshot->voices, 0, voice_count * sizeof(*snapshot->voices));
+    }
+
+    snapshot->voice_count = voice_count;
+
+    return snapshot;
+}
+
+/* Release a snapshot and every scale name it owns. */
+void delete_fluid_tuning_snapshot(fluid_tuning_snapshot_t *snapshot)
+{
+    int i;
+
+    fluid_return_if_fail(snapshot != NULL);
+
+    if(snapshot->scales != NULL)
+    {
+        for(i = 0; i < snapshot->scale_count; i++)
+        {
+            FLUID_FREE(snapshot->scales[i].name);
+        }
+
+        FLUID_FREE(snapshot->scales);
+    }
+
+    FLUID_FREE(snapshot->channels);
+    FLUID_FREE(snapshot->voices);
+    FLUID_FREE(snapshot);
+}

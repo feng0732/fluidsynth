@@ -1,6 +1,9 @@
 /*!
 
 \page RecentChanges Recent Changes
+\section NewIn2_6_4 What's new in 2.6.4?
+- An API for querying the full MIDI Tuning Standard state has been added, see fluid_synth_get_tuning_snapshot(). It reports the defined scales, the scale selected by each channel and the tuning pitch actually used by sounding notes (absolute cents), and remains valid after later tuning edits.
+
 \section NewIn2_6_0 What's new in 2.6.0?
 - A lookahead limiter has been added, see \setting{synth_limiter_active} and other related limiter settings
 - Support for 24bit and 32bit audio has been added, see fluid_synth_write_s24() and fluid_synth_write_s32()

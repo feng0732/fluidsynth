@@ -46,6 +46,53 @@ struct _fluid_tuning_t
     fluid_atomic_int_t refcount;         /* Tuning reference count */
 };
 
+/* One tuning scale table as captured in a state snapshot. */
+typedef struct _fluid_tuning_snapshot_scale_t
+{
+    int bank;           /* tuning bank of this scale */
+    int prog;           /* tuning program of this scale */
+    char *name;         /* scale label, owned by the snapshot */
+    double pitch[128];  /* absolute pitch in cents for every key */
+} fluid_tuning_snapshot_scale_t;
+
+/* Current tuning selection of one MIDI channel. */
+typedef struct _fluid_tuning_snapshot_channel_t
+{
+    int bank;           /* selected tuning bank (meaningless if has_tuning is FALSE) */
+    int prog;           /* selected tuning program (meaningless if has_tuning is FALSE) */
+    int has_tuning;     /* TRUE if the channel is bound to a scale table at all */
+    int scale_index;    /* index into the snapshot's scale array, or -1 if unbound */
+} fluid_tuning_snapshot_channel_t;
+
+/* One note that was actually sounding when the snapshot was taken. */
+typedef struct _fluid_tuning_snapshot_voice_t
+{
+    int channel;        /* MIDI channel of the voice */
+    int key;            /* key of the originating noteon event */
+    int actual_key;     /* effective key, honoring a fixed key generator */
+    double pitch;       /* tuning-derived pitch in absolute cents, without bend/modulation */
+    unsigned int id;    /* voice id, useful for correlating with callbacks */
+} fluid_tuning_snapshot_voice_t;
+
+/*
+ * Immutable copy of the MIDI Tuning Standard state. It owns all of its
+ * storage, so it stays valid after the synth changes or is deleted, until it
+ * is released with fluid_tuning_snapshot_free().
+ */
+struct _fluid_tuning_snapshot_t
+{
+    int scale_count;
+    fluid_tuning_snapshot_scale_t *scales;
+    int channel_count;
+    fluid_tuning_snapshot_channel_t *channels;
+    int voice_count;
+    fluid_tuning_snapshot_voice_t *voices;
+};
+
+fluid_tuning_snapshot_t *new_fluid_tuning_snapshot(int scale_count, int channel_count,
+        int voice_count);
+void delete_fluid_tuning_snapshot(fluid_tuning_snapshot_t *snapshot);
+
 fluid_tuning_t *new_fluid_tuning(const char *name, int bank, int prog);
 void delete_fluid_tuning(fluid_tuning_t *tuning);
 fluid_tuning_t *fluid_tuning_duplicate(fluid_tuning_t *tuning);
