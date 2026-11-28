@@ -299,7 +299,13 @@ void fluid_synth_process_event_queue(fluid_synth_t *synth);
 
 int
 fluid_synth_process_LOCAL(fluid_synth_t *synth, int len, int nfx, float *fx[],
-                          int nout, float *out[], int (*block_render_func)(fluid_synth_t *, int));
+                          int nout, float *out[],
+                          int (*block_render_func)(fluid_synth_t *, int));
+int
+fluid_synth_process_layout_LOCAL(fluid_synth_t *synth, int len,
+                                 const fluid_synth_bus_t *layout, int nbusses,
+                                 float *out[],
+                                 int (*block_render_func)(fluid_synth_t *, int));
 int
 fluid_synth_write_float_LOCAL(fluid_synth_t *synth, int len,
                               void *lout, int loff, int lincr,

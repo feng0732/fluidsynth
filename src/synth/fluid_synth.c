@@ -4647,6 +4647,228 @@ fluid_synth_process_LOCAL(fluid_synth_t *synth, int len, int nfx, float *fx[],
     return FLUID_OK;
 }
 
+/**
+ * Validate one entry of an explicit render layout and resolve it to the
+ * index of the stereo buffer inside the mixer's dry / effects buffers.
+ *
+ * @param synth FluidSynth instance
+ * @param bus Layout entry provided by the caller
+ * @param idx Receives the zero based stereo buffer index on success
+ * @param is_fx Receives TRUE if the entry refers to an effects buffer,
+ *  FALSE if it refers to a dry buffer
+ * @return #FLUID_OK on success, #FLUID_FAILED otherwise
+ */
+static int
+fluid_synth_layout_resolve_bus(fluid_synth_t *synth, const fluid_synth_bus_t *bus,
+                               int *idx, int *is_fx)
+{
+    switch(bus->type)
+    {
+    case FLUID_SYNTH_BUS_DRY:
+        if(bus->group < 0 || bus->group >= synth->audio_groups)
+        {
+            FLUID_LOG(FLUID_ERR, "Invalid render layout: dry audio group %d is "
+                      "out of range (0..%d).", bus->group, synth->audio_groups - 1);
+            return FLUID_FAILED;
+        }
+
+        *idx = bus->group;
+        *is_fx = FALSE;
+        return FLUID_OK;
+
+    case FLUID_SYNTH_BUS_REVERB:
+    case FLUID_SYNTH_BUS_CHORUS:
+        if(bus->group < 0 || bus->group >= synth->effects_groups)
+        {
+            FLUID_LOG(FLUID_ERR, "Invalid render layout: effects unit %d is "
+                      "out of range (0..%d).", bus->group, synth->effects_groups - 1);
+            return FLUID_FAILED;
+        }
+
+        /* mixer effects buffer ordering within a unit: reverb first, then chorus */
+        *idx = bus->group * synth->effects_channels
+               + (bus->type == FLUID_SYNTH_BUS_REVERB
+                  ? SYNTH_REVERB_CHANNEL
+                  : SYNTH_CHORUS_CHANNEL);
+        *is_fx = TRUE;
+        return FLUID_OK;
+
+    default:
+        FLUID_LOG(FLUID_ERR, "Invalid render layout: unknown bus type %d.",
+                  (int)bus->type);
+        return FLUID_FAILED;
+    }
+}
+
+/**
+ * Synthesize floating point audio into an explicit, caller defined bus layout.
+ *
+ * @param synth FluidSynth instance
+ *
+ * @param len Count of audio frames to synthesize and store in every output
+ * buffer. Zero value is permitted, the function does nothing and returns
+ * #FLUID_OK.
+ *
+ * @param layout Array of \p nbusses #fluid_synth_bus_t descriptors selecting
+ * and ordering the dry audio groups (instrument stems) and effect outputs
+ * (reverb and chorus of each effects unit). May be \c NULL if \p nbusses is 0.
+ *
+ * @param nbusses Number of stereo busses in \p layout, i.e. half the number of
+ * planar float buffers in \p out.
+ *
+ * @param out Array of <code>2 * nbusses</code> planar float buffers. The stereo
+ * bus declared at layout index \p b is rendered to \c out[2*b] (left) and
+ * \c out[2*b+1] (right); each buffer must hold \p len elements. Individual
+ * \c NULL buffers are permitted and cause the corresponding side of the bus
+ * to be skipped. Buffers of different busses may alias, in which case the
+ * respective audio is summed.
+ *
+ * @return #FLUID_OK on success, #FLUID_FAILED otherwise,
+ *  - \c layout is \c NULL while \p nbusses is greater than zero, or
+ *    \c out is \c NULL while \p nbusses is greater than zero.
+ *  - \p nbusses is negative or \p len is negative.
+ *  - a layout entry references an unknown bus type, a dry audio group outside
+ *    <code>0..fluid_synth_count_audio_groups()-1</code>, or an effects unit
+ *    outside <code>0..fluid_synth_count_effects_groups()-1</code>.
+ *
+ * Unlike fluid_synth_process(), the channel assignment of every output buffer
+ * is fully determined by the declared #fluid_synth_bus_t identity: no implicit
+ * wrapping or mixing of unrelated audio groups takes place. Effect outputs
+ * still originate from the effects unit the voices are routed to based on
+ * their MIDI channel, i.e. the layout only reorganizes the rendered outputs.
+ *
+ * @parblock
+ * @note As with fluid_synth_process(), audio is mixed (added) into \p out, so
+ * the caller must zero the buffers before the first call of a render
+ * sequence. The internal synthesis state (playback position, reverb and
+ * chorus state) is only advanced once the whole layout has been accepted;
+ * a rejected layout returns #FLUID_FAILED without rendering any sample and
+ * leaves the synthesis position unchanged, so the next valid call continues
+ * exactly where the previous successful render stopped.
+ * @endparblock
+ *
+ * @parblock
+ * @note Should only be called from synthesis thread.
+ * @endparblock
+ *
+ * @since 2.7.0
+ */
+int
+fluid_synth_process_layout(fluid_synth_t *synth, int len,
+                           const fluid_synth_bus_t *layout, int nbusses,
+                           float *out[])
+{
+    return fluid_synth_process_layout_LOCAL(synth, len, layout, nbusses, out,
+                                            fluid_synth_render_blocks);
+}
+
+/* declared public (instead of static) for testing purpose */
+int
+fluid_synth_process_layout_LOCAL(fluid_synth_t *synth, int len,
+                                 const fluid_synth_bus_t *layout, int nbusses,
+                                 float *out[],
+                                 int (*block_render_func)(fluid_synth_t *, int))
+{
+    fluid_real_t *left_in, *fx_left_in;
+    fluid_real_t *right_in, *fx_right_in;
+    double time = fluid_utime();
+    float cpu_load;
+    int i, num, count, buffered_blocks;
+
+    /* Resolved mixer buffer index and dry/fx classification of every layout bus.
+     * The whole layout is validated before any synthesis state is touched. */
+    FLUID_DECLARE_VLA(int, buf_idx, nbusses > 0 ? nbusses : 1);
+    FLUID_DECLARE_VLA(int, is_fx, nbusses > 0 ? nbusses : 1);
+
+    fluid_return_val_if_fail(synth != NULL, FLUID_FAILED);
+    fluid_return_val_if_fail(nbusses >= 0, FLUID_FAILED);
+    fluid_return_val_if_fail((layout != NULL) || (nbusses == 0), FLUID_FAILED);
+    fluid_return_val_if_fail((out != NULL) || (nbusses == 0), FLUID_FAILED);
+    fluid_return_val_if_fail(len >= 0, FLUID_FAILED);
+    fluid_return_val_if_fail(len != 0, FLUID_OK); // to avoid raising FE_DIVBYZERO below
+
+    /*
+     * Validate and resolve the entire layout before touching any synthesis
+     * state: an unacceptable layout must fail without advancing the playback
+     * position or the reverb/chorus effect states.
+     */
+    for(i = 0; i < nbusses; i++)
+    {
+        if(fluid_synth_layout_resolve_bus(synth, &layout[i],
+                                          &buf_idx[i], &is_fx[i]) == FLUID_FAILED)
+        {
+            return FLUID_FAILED;
+        }
+    }
+
+    /* get internal mixer audio dry buffer's pointer (left and right channel) */
+    fluid_rvoice_mixer_get_bufs(synth->eventhandler->mixer, &left_in, &right_in);
+    /* get internal mixer audio effect buffer's pointer (left and right channel) */
+    fluid_rvoice_mixer_get_fx_bufs(synth->eventhandler->mixer, &fx_left_in, &fx_right_in);
+
+    /* keep effects in the dedicated internal effects buffers, like fluid_synth_process() */
+    fluid_rvoice_mixer_set_mix_fx(synth->eventhandler->mixer, FALSE);
+
+    /* First, take what's still available in the buffer */
+    count = 0;
+    /* synth->cur indicates if available samples are still in internal mixer buffer */
+    num = synth->cur;
+
+    buffered_blocks = (synth->cur + FLUID_BUFSIZE - 1) / FLUID_BUFSIZE;
+    if(synth->cur < buffered_blocks * FLUID_BUFSIZE)
+    {
+        /* yes, available sample are in internal mixer buffer */
+        int available = (buffered_blocks * FLUID_BUFSIZE) - synth->cur;
+        num = (available > len) ? len : available;
+
+        for(i = 0; i < nbusses; i++)
+        {
+            const fluid_real_t *src_l = is_fx[i] ? fx_left_in : left_in;
+            const fluid_real_t *src_r = is_fx[i] ? fx_right_in : right_in;
+
+            fluid_synth_mix_single_buffer(out[i * 2], 0, src_l, synth->cur,
+                                          buf_idx[i], num);
+            fluid_synth_mix_single_buffer(out[i * 2 + 1], 0, src_r, synth->cur,
+                                          buf_idx[i], num);
+        }
+
+        count += num;
+        num += synth->cur; /* if we're now done, num becomes the new synth->cur below */
+    }
+
+    /* Then, render blocks and copy till we have 'len' samples  */
+    while(count < len)
+    {
+        /* always render full block multiple of FLUID_BUFSIZE */
+        int blocksleft = (len - count + FLUID_BUFSIZE - 1) / FLUID_BUFSIZE;
+        /* render audio (dry and effect) to respective internal dry and effect buffers */
+        int blockcount = block_render_func(synth, blocksleft);
+
+        num = (blockcount * FLUID_BUFSIZE > len - count) ? len - count : blockcount * FLUID_BUFSIZE;
+
+        for(i = 0; i < nbusses; i++)
+        {
+            const fluid_real_t *src_l = is_fx[i] ? fx_left_in : left_in;
+            const fluid_real_t *src_r = is_fx[i] ? fx_right_in : right_in;
+
+            fluid_synth_mix_single_buffer(out[i * 2], count, src_l, 0,
+                                          buf_idx[i], num);
+            fluid_synth_mix_single_buffer(out[i * 2 + 1], count, src_r, 0,
+                                          buf_idx[i], num);
+        }
+
+        count += num;
+    }
+
+    synth->cur = num;
+
+    time = fluid_utime() - time;
+    cpu_load = 0.5 * (fluid_atomic_float_get(&synth->cpu_load) + time * synth->sample_rate / len / 10000.0);
+    fluid_atomic_float_set(&synth->cpu_load, cpu_load);
+
+    return FLUID_OK;
+}
+
 
 /**
  * Synthesize a block of floating point audio samples to audio buffers.

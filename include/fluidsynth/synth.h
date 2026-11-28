@@ -385,6 +385,56 @@ FLUID_DEPRECATED FLUIDSYNTH_API int fluid_synth_nwrite_float(fluid_synth_t *synt
 FLUIDSYNTH_API int fluid_synth_process(fluid_synth_t *synth, int len,
                                        int nfx, float *fx[],
                                        int nout, float *out[]);
+
+/**
+ * Kind of a synthesis bus used by #fluid_synth_bus_t.
+ *
+ * @since 2.7.0
+ */
+enum fluid_synth_bus_type
+{
+    FLUID_SYNTH_BUS_DRY = 0,    /**< Dry (unprocessed) stereo audio group (stem) */
+    FLUID_SYNTH_BUS_REVERB = 1, /**< Reverb effect output of an effects unit */
+    FLUID_SYNTH_BUS_CHORUS = 2, /**< Chorus effect output of an effects unit */
+    FLUID_SYNTH_BUS_LAST = 3    /**< @internal Number of bus kinds, not a valid value */
+};
+
+/**
+ * Descriptor of one stereo bus in an explicit render layout.
+ *
+ * Pass an array of these descriptors to fluid_synth_process_layout() to choose
+ * and order the dry audio groups and effect outputs rendered to the caller's
+ * buffers. Each descriptor identifies one stereo bus; the two planar float
+ * buffers of that bus are filled in declaration order, interleaved as
+ * left/right pairs (i.e. bus index \c b writes \c out[2*b] and \c out[2*b+1]).
+ *
+ * - For #FLUID_SYNTH_BUS_DRY, \c group is a zero based dry audio group index
+ *   in the range <code>0 <= group < fluid_synth_count_audio_groups()</code>.
+ *   Voices of MIDI channel \c chan are routed to dry group
+ *   <code>chan % fluid_synth_count_audio_groups()</code>.
+ * - For #FLUID_SYNTH_BUS_REVERB and #FLUID_SYNTH_BUS_CHORUS, \c group is a
+ *   zero based effects unit index in the range
+ *   <code>0 <= group < fluid_synth_count_effects_groups()</code>. The effect
+ *   is still fed by the voices routed to that effects unit (MIDI channel
+ *   <code>chan % fluid_synth_count_effects_groups()</code>), so a layout only
+ *   reorganizes the outputs and never changes which audio group feeds an
+ *   effect.
+ *
+ * The same bus may be referenced more than once (its audio is then mixed into
+ * several output buffers), and different busses may point at the same output
+ * buffers (their audio gets summed).
+ *
+ * @since 2.7.0
+ */
+typedef struct
+{
+    enum fluid_synth_bus_type type; /**< Kind of the bus (dry, reverb or chorus) */
+    int group;                      /**< Zero based audio group / effects unit index */
+} fluid_synth_bus_t;
+
+FLUIDSYNTH_API int fluid_synth_process_layout(fluid_synth_t *synth, int len,
+        const fluid_synth_bus_t *layout, int nbusses,
+        float *out[]);
 /** @} Audio Rendering */
 
 

@@ -1,6 +1,9 @@
 /*!
 
 \page RecentChanges Recent Changes
+\section NewIn2_7_0 What's new in 2.7.0?
+- Explicit bus layout rendering has been added: fluid_synth_process_layout() renders caller selected and ordered dry audio groups (instrument stems) and reverb/chorus effect outputs into planar buffers, with each output channel matching the declared #fluid_synth_bus_t bus identity. Effect outputs still originate from the effects unit the voices are routed to, and invalid layouts fail without advancing the playback position or effect states. Existing render functions and the default mix are unchanged.
+
 \section NewIn2_6_0 What's new in 2.6.0?
 - A lookahead limiter has been added, see \setting{synth_limiter_active} and other related limiter settings
 - Support for 24bit and 32bit audio has been added, see fluid_synth_write_s24() and fluid_synth_write_s32()
